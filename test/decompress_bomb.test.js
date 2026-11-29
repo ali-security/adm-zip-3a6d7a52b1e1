@@ -3,6 +3,7 @@
 const { expect } = require("chai");
 const zlib = require("zlib");
 const Zip = require("../adm-zip");
+const Utils = require("../util");
 
 // Regression test for CVE-2026-39244:
 // adm-zip allocated the entry output buffer from the attacker-declared
@@ -24,9 +25,9 @@ const u32 = (n) => {
 
 // Build a single-entry zip that declares `declaredSize` uncompressed bytes while
 // only carrying `content` bytes of (crc-invalid) payload.
-function craftBomb(declaredSize, method, content) {
+// crc defaults to 0, deliberately wrong: alloc used to happen before the crc check
+function craftBomb(declaredSize, method, content, crc = 0) {
     const name = Buffer.from("a");
-    const crc = 0; // deliberately wrong: alloc used to happen before the crc check
     const lfh = Buffer.concat([
         u32(0x04034b50),
         u16(20),
@@ -150,5 +151,59 @@ describe("decompression bomb (declared size) - CVE-2026-39244", () => {
                 }
             })
         );
+    });
+});
+
+// Regression test for GHSA-c6fg-446q-cg94:
+// getDataAsync() inflates through zlib.createInflateRaw(), and the streaming API
+// ignores maxOutputLength. An entry whose deflate stream expands far past its
+// declared uncompressed size was therefore decompressed without limit on the
+// async path, while the synchronous getData() path is capped at the declared size.
+describe("getDataAsync output cap (declared size) - GHSA-c6fg-446q-cg94", () => {
+    const DECLARED = 1024;
+    // 32 MB of zeros deflate to ~32 KB; the crc matches the real payload, so only
+    // the declared-size cap can reject the entry
+    const payload = Buffer.alloc(32 * 1024 * 1024);
+    const bomb = craftBomb(DECLARED, 8 /* DEFLATED */, zlib.deflateRawSync(payload), Utils.crc32(payload));
+
+    function expectCapped(done) {
+        return (data, err) => {
+            try {
+                expect(err, "an entry inflating past its declared size must fail").to.be.an("error");
+                expect(err.message).to.match(/exceeds the declared uncompressed size/);
+                expect(data.length, "the oversized output must not be returned").to.equal(0);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        };
+    }
+
+    it("getDataAsync stops inflating once the declared size is exceeded", (done) => {
+        const zip = new Zip(bomb);
+        zip.getEntries()[0].getDataAsync(expectCapped(done));
+    });
+
+    it("readFileAsync stops inflating once the declared size is exceeded", (done) => {
+        const zip = new Zip(bomb);
+        zip.readFileAsync("a", expectCapped(done));
+    });
+
+    it("getDataAsync still reads a legitimate multi-chunk DEFLATED entry", (done) => {
+        const zip = new Zip();
+        // larger than zlib's 16 KB chunk, so the output arrives in several parts
+        // and the total lands exactly on the declared size
+        const data = Buffer.from("hello world ".repeat(20000));
+        zip.addFile("d.txt", data);
+        const round = new Zip(zip.toBuffer());
+        round.getEntry("d.txt").getDataAsync((result, err) => {
+            try {
+                expect(err).to.equal(undefined);
+                expect(result.equals(data)).to.equal(true);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        });
     });
 });
